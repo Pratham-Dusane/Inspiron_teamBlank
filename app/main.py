@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from typing import Any
 
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
@@ -72,14 +73,14 @@ def _extract_data(parsed_edi: Any) -> dict[str, Any]:
     return {}
 
 
-def _process_edi_text(
-    edi_content: str,
+def _process_edi_source(
+    source: str,
     include_raw: bool,
     include_validation_errors: bool,
     strict: bool,
 ) -> dict[str, Any]:
     try:
-        parsed = parse(edi_content)
+        parsed = parse(source)
         validation_result = validate(parsed)
         exported = export_json(parsed, validation_result=validation_result, include_raw=include_raw)
         extracted = _extract_data(parsed)
@@ -104,6 +105,46 @@ def _process_edi_text(
     except Exception as exc:
         logger.exception("Failed to process EDI payload")
         raise HTTPException(status_code=400, detail=f"Failed to process EDI: {exc}") from exc
+
+
+def _process_edi_text(
+    edi_content: str,
+    include_raw: bool,
+    include_validation_errors: bool,
+    strict: bool,
+) -> dict[str, Any]:
+    return _process_edi_source(
+        source=edi_content,
+        include_raw=include_raw,
+        include_validation_errors=include_validation_errors,
+        strict=strict,
+    )
+
+
+def _process_edi_bytes(
+    payload: bytes,
+    include_raw: bool,
+    include_validation_errors: bool,
+    strict: bool,
+) -> dict[str, Any]:
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".edi") as tmp_file:
+            tmp_file.write(payload)
+            temp_path = tmp_file.name
+
+        return _process_edi_source(
+            source=temp_path,
+            include_raw=include_raw,
+            include_validation_errors=include_validation_errors,
+            strict=strict,
+        )
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                logger.warning("Failed to delete temp file %s", temp_path)
 
 
 @app.get("/health")
@@ -138,13 +179,8 @@ async def process_edi_file(
     if not payload:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-    try:
-        edi_content = payload.decode("utf-8")
-    except UnicodeDecodeError:
-        edi_content = payload.decode("latin-1")
-
-    return _process_edi_text(
-        edi_content=edi_content,
+    return _process_edi_bytes(
+        payload=payload,
         include_raw=include_raw,
         include_validation_errors=include_validation_errors,
         strict=strict,
