@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any
+
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from validedi import export_json, extract_claims, extract_enrollments, extract_payments, parse, validate
+
+logger = logging.getLogger("validedi-service")
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+
+app = FastAPI(
+    title="ValidEDI Azure Microservice",
+    version="1.0.0",
+    description="Parse, validate, and extract healthcare EDI data using validedi 0.3.0.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+SERVICE_API_KEY = os.getenv("SERVICE_API_KEY", "").strip()
+
+
+class ProcessEDIRequest(BaseModel):
+    edi_content: str = Field(..., min_length=10, description="Raw EDI text payload")
+    include_raw: bool = Field(default=False, description="Include raw EDI content in export output")
+    include_validation_errors: bool = Field(default=True, description="Return detailed validation errors")
+    strict: bool = Field(default=False, description="Return HTTP 422 when validation fails")
+
+
+def _ensure_api_key(provided_key: str | None) -> None:
+    if SERVICE_API_KEY and provided_key != SERVICE_API_KEY:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _serialize_errors(validation_result: Any, include_validation_errors: bool) -> list[dict[str, Any]]:
+    if not include_validation_errors:
+        return []
+
+    serialized: list[dict[str, Any]] = []
+    for err in getattr(validation_result, "errors", []):
+        serialized.append(
+            {
+                "code": getattr(err, "code", None),
+                "severity": getattr(err, "severity", None),
+                "segment": getattr(err, "segment", None),
+                "element": getattr(err, "element", None),
+                "loop": getattr(err, "loop", None),
+                "position": getattr(err, "position", None),
+                "message": getattr(err, "message", None),
+            }
+        )
+    return serialized
+
+
+def _extract_data(parsed_edi: Any) -> dict[str, Any]:
+    tx_type = parsed_edi.envelope.transaction_type
+    if tx_type in ("837p", "837i"):
+        return {"claims": extract_claims(parsed_edi)}
+    if tx_type == "835":
+        return {"payments": extract_payments(parsed_edi)}
+    if tx_type == "834":
+        return {"enrollments": extract_enrollments(parsed_edi)}
+    return {}
+
+
+def _process_edi_text(
+    edi_content: str,
+    include_raw: bool,
+    include_validation_errors: bool,
+    strict: bool,
+) -> dict[str, Any]:
+    try:
+        parsed = parse(edi_content)
+        validation_result = validate(parsed)
+        exported = export_json(parsed, validation_result=validation_result, include_raw=include_raw)
+        extracted = _extract_data(parsed)
+
+        response = {
+            "status": "processed",
+            "transaction_type": parsed.envelope.transaction_type,
+            "is_valid": validation_result.is_valid,
+            "error_count": validation_result.error_count,
+            "warning_count": validation_result.warning_count,
+            "validation_errors": _serialize_errors(validation_result, include_validation_errors),
+            "exported": exported,
+            "extracted": extracted,
+        }
+
+        if strict and not validation_result.is_valid:
+            raise HTTPException(status_code=422, detail=response)
+
+        return response
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to process EDI payload")
+        raise HTTPException(status_code=400, detail=f"Failed to process EDI: {exc}") from exc
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/v1/edi/process")
+def process_edi(
+    request: ProcessEDIRequest,
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+) -> dict[str, Any]:
+    _ensure_api_key(x_api_key)
+    return _process_edi_text(
+        edi_content=request.edi_content,
+        include_raw=request.include_raw,
+        include_validation_errors=request.include_validation_errors,
+        strict=request.strict,
+    )
+
+
+@app.post("/v1/edi/process-file")
+async def process_edi_file(
+    file: UploadFile = File(...),
+    include_raw: bool = False,
+    include_validation_errors: bool = True,
+    strict: bool = False,
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+) -> dict[str, Any]:
+    _ensure_api_key(x_api_key)
+    payload = await file.read()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+    try:
+        edi_content = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        edi_content = payload.decode("latin-1")
+
+    return _process_edi_text(
+        edi_content=edi_content,
+        include_raw=include_raw,
+        include_validation_errors=include_validation_errors,
+        strict=strict,
+    )
