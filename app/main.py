@@ -5,7 +5,7 @@ import os
 import tempfile
 from typing import Any
 
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from validedi import export_json, extract_claims, extract_enrollments, extract_payments, parse, validate
@@ -113,8 +113,9 @@ def _process_edi_text(
     include_validation_errors: bool,
     strict: bool,
 ) -> dict[str, Any]:
-    return _process_edi_source(
-        source=edi_content,
+    # Parse text via temp file to avoid parse() treating malformed content as a file path.
+    return _process_edi_bytes(
+        payload=edi_content.encode("utf-8"),
         include_raw=include_raw,
         include_validation_errors=include_validation_errors,
         strict=strict,
@@ -163,6 +164,27 @@ def process_edi(
         include_raw=request.include_raw,
         include_validation_errors=request.include_validation_errors,
         strict=request.strict,
+    )
+
+
+@app.post("/v1/edi/process-text")
+async def process_edi_text(
+    request: Request,
+    include_raw: bool = False,
+    include_validation_errors: bool = True,
+    strict: bool = False,
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+) -> dict[str, Any]:
+    _ensure_api_key(x_api_key)
+    payload = await request.body()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Request body is empty")
+
+    return _process_edi_bytes(
+        payload=payload,
+        include_raw=include_raw,
+        include_validation_errors=include_validation_errors,
+        strict=strict,
     )
 
 
