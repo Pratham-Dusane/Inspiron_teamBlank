@@ -7,8 +7,11 @@ from typing import Any
 
 from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from validedi import export_json, extract_claims, extract_enrollments, extract_payments, parse, validate
+
+from app.llm_summarizer import summarize_edi_json
 
 logger = logging.getLogger("validedi-service")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -35,6 +38,7 @@ class ProcessEDIRequest(BaseModel):
     include_raw: bool = Field(default=False, description="Include raw EDI content in export output")
     include_validation_errors: bool = Field(default=True, description="Return detailed validation errors")
     strict: bool = Field(default=False, description="Return HTTP 422 when validation fails")
+    summarize: bool = Field(default=False, description="Use LLM to return a plain-text summary instead of JSON")
 
 
 def _ensure_api_key(provided_key: str | None) -> None:
@@ -78,7 +82,8 @@ def _process_edi_source(
     include_raw: bool,
     include_validation_errors: bool,
     strict: bool,
-) -> dict[str, Any]:
+    summarize: bool = False,
+) -> dict[str, Any] | str:
     try:
         parsed = parse(source)
         validation_result = validate(parsed)
@@ -99,6 +104,21 @@ def _process_edi_source(
         if strict and not validation_result.is_valid:
             raise HTTPException(status_code=422, detail=response)
 
+        # --- LLM Summarization ---
+        if summarize:
+            try:
+                summary_text = summarize_edi_json(response)
+                return {
+                    "status": "processed",
+                    "transaction_type": parsed.envelope.transaction_type,
+                    "is_valid": validation_result.is_valid,
+                    "summary": summary_text,
+                }
+            except Exception as llm_exc:
+                logger.exception("LLM summarization failed, returning raw JSON")
+                response["llm_error"] = f"Summarization failed: {llm_exc}"
+                return response
+
         return response
     except HTTPException:
         raise
@@ -112,13 +132,15 @@ def _process_edi_text(
     include_raw: bool,
     include_validation_errors: bool,
     strict: bool,
-) -> dict[str, Any]:
+    summarize: bool = False,
+) -> dict[str, Any] | str:
     # Parse text via temp file to avoid parse() treating malformed content as a file path.
     return _process_edi_bytes(
         payload=edi_content.encode("utf-8"),
         include_raw=include_raw,
         include_validation_errors=include_validation_errors,
         strict=strict,
+        summarize=summarize,
     )
 
 
@@ -127,7 +149,8 @@ def _process_edi_bytes(
     include_raw: bool,
     include_validation_errors: bool,
     strict: bool,
-) -> dict[str, Any]:
+    summarize: bool = False,
+) -> dict[str, Any] | str:
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".edi") as tmp_file:
@@ -139,6 +162,7 @@ def _process_edi_bytes(
             include_raw=include_raw,
             include_validation_errors=include_validation_errors,
             strict=strict,
+            summarize=summarize,
         )
     finally:
         if temp_path:
@@ -164,6 +188,7 @@ def process_edi(
         include_raw=request.include_raw,
         include_validation_errors=request.include_validation_errors,
         strict=request.strict,
+        summarize=request.summarize,
     )
 
 
@@ -173,6 +198,7 @@ async def process_edi_text(
     include_raw: bool = False,
     include_validation_errors: bool = True,
     strict: bool = False,
+    summarize: bool = False,
     x_api_key: str | None = Header(default=None, alias="x-api-key"),
 ) -> dict[str, Any]:
     _ensure_api_key(x_api_key)
@@ -185,6 +211,7 @@ async def process_edi_text(
         include_raw=include_raw,
         include_validation_errors=include_validation_errors,
         strict=strict,
+        summarize=summarize,
     )
 
 
@@ -194,6 +221,7 @@ async def process_edi_file(
     include_raw: bool = False,
     include_validation_errors: bool = True,
     strict: bool = False,
+    summarize: bool = False,
     x_api_key: str | None = Header(default=None, alias="x-api-key"),
 ) -> dict[str, Any]:
     _ensure_api_key(x_api_key)
@@ -206,4 +234,27 @@ async def process_edi_file(
         include_raw=include_raw,
         include_validation_errors=include_validation_errors,
         strict=strict,
+        summarize=summarize,
     )
+
+
+@app.post("/v1/edi/summarize", response_class=PlainTextResponse)
+def summarize_edi(
+    request: ProcessEDIRequest,
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+) -> str:
+    """Dedicated endpoint that always returns a plain-text LLM summary."""
+    _ensure_api_key(x_api_key)
+    result = _process_edi_text(
+        edi_content=request.edi_content,
+        include_raw=request.include_raw,
+        include_validation_errors=request.include_validation_errors,
+        strict=request.strict,
+        summarize=True,
+    )
+    # Return just the summary text for the plain-text endpoint
+    if isinstance(result, dict) and "summary" in result:
+        return result["summary"]
+    # Fallback: if summarization failed, return the error info
+    import json
+    return json.dumps(result, indent=2, default=str)
